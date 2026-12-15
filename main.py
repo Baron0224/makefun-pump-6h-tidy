@@ -30,6 +30,15 @@ stakes, momentum entries at age 300+ and hold-to-graduation variants
 all lost more on the same replay; the fee drag (2.5% round trip plus
 tx fees) is what this design minimises while keeping the right tail.
 
+Revision (guardrail pacing): the dev slices cleared 20 round trips
+comfortably, but a quieter final window might not, and missing the
+20-mint bar ranks the entry below every entry that meets it. The bot
+now counts its closed round trips of >= 0.01 SOL; past 70% of the
+window (100,750 slots, the dev window's 6 h slot count) with fewer
+than 22 round trips banked or open, it switches to probe entries --
+same exits, looser entry filters, 0.02 SOL stakes -- until the bar
+is safe.
+
 Deterministic: no clock, no randomness, no I/O. Decisions iterate
 dicts in insertion order and use sets only for membership/length.
 """
@@ -91,16 +100,21 @@ class Coin:
 
 
 class Held:
-    __slots__ = ("entry_slot", "peak_value", "tp1_done")
+    __slots__ = ("entry_slot", "peak_value", "tp1_done", "buy_total")
 
     def __init__(self, entry_slot):
         self.entry_slot = entry_slot
         self.peak_value = 0
         self.tp1_done = False
+        self.buy_total = 0
 
 
 coins = {}
 held = {}
+first_slot = None
+round_trips = 0
+WINDOW_SLOTS = 100_750  # 6 h of slots in the dev window (403,023 slots / 24 h)
+PROBE_STAKE = 20_000_000  # 0.02 SOL
 
 
 def sell_value(curve, tok):
@@ -151,6 +165,7 @@ def track_fills(batch):
         if f["side"] == "buy":
             if mint not in held:
                 held[mint] = Held(int(f["slot"]))
+            held[mint].buy_total += int(f["quote_lamports"])
         else:
             # A sell fill that empties the position closes our record;
             # state.positions is authoritative, reconciled in on_batch.
@@ -158,9 +173,12 @@ def track_fills(batch):
 
 
 def on_batch(state, batch):
+    global first_slot, round_trips
     track_events(batch)
     track_fills(batch)
     slot = batch["slot"]
+    if first_slot is None:
+        first_slot = slot
     caps = state.hello["caps"]
     tx = state.tx_fee_lamports()
     free = state.free_cash_lamports()
@@ -171,10 +189,17 @@ def on_batch(state, batch):
     # positions (sold out, completed, flattened) is done for good.
     for mint in list(held):
         if mint not in state.positions and mint not in pending_buys:
+            if held[mint].buy_total >= MIN_BUY:
+                round_trips += 1
             del held[mint]
             c = coins.get(mint)
             if c is not None:
                 c.done = True
+
+    # Guardrail pacing: late in the window with the 20-mint bar at
+    # risk, loosen entries to cheap probes (same exits).
+    progress = (slot - first_slot) / WINDOW_SLOTS if first_slot is not None else 0
+    probing = progress > 0.7 and round_trips + len(held) < 22
 
     orders = []
 
@@ -226,7 +251,7 @@ def on_batch(state, batch):
         if c.done or mint in held or mint in pending_buys:
             continue
         age = slot - c.created_slot
-        if age < 0 or age > MAX_AGE:
+        if age < 0 or age > (6 if probing else MAX_AGE):
             continue
         curve = state.curves.get(mint)
         if curve is None or curve.complete:
@@ -235,9 +260,12 @@ def on_batch(state, batch):
             continue
         if c.dev_sold or c.trades < 1:
             continue
-        if c.dev_buy < MIN_DEV_BUY or c.dev_buy > MAX_DEV_BUY:
+        if probing:
+            if c.dev_buy > 3 * SOL:
+                continue
+        elif c.dev_buy < MIN_DEV_BUY or c.dev_buy > MAX_DEV_BUY:
             continue
-        if len(c.buyers) < MIN_BUYERS or len(c.buyers) > MAX_BUYERS:
+        if not probing and (len(c.buyers) < MIN_BUYERS or len(c.buyers) > MAX_BUYERS):
             continue
         if c.buy_sol > 0 and c.sell_sol * 10_000 // c.buy_sol > MAX_SELL_RATIO_BPS:
             continue
@@ -248,10 +276,12 @@ def on_batch(state, batch):
             if rhs <= 0:
                 continue
             runup_bps = lhs // rhs - 10_000
-            if runup_bps < MIN_RUNUP_BPS or runup_bps > MAX_RUNUP_BPS:
+            lo = -500 if probing else MIN_RUNUP_BPS
+            hi = 15_000 if probing else MAX_RUNUP_BPS
+            if runup_bps < lo or runup_bps > hi:
                 continue
         cap = state.max_buy_lamports(mint)
-        amount = min(cap, STAKE)
+        amount = min(cap, PROBE_STAKE if probing else STAKE)
         if amount < MIN_BUY or free < amount + tx:
             continue
         orders.append({"side": "buy", "mint": mint, "quote_lamports": amount,
